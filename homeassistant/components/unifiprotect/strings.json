@@ -868,9 +868,6 @@
       },
       "tracking_person": {
         "name": "[%key:component::unifiprotect::entity::binary_sensor::tracking_person::name%]"
-      },
-      "arm_profile": {
-        "name": "Arm {profile}"
       }
     },
     "text": {

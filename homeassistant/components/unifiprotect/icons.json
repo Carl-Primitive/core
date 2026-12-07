@@ -437,12 +437,6 @@
       },
       "tracking_person": {
         "default": "mdi:walk"
-      },
-      "arm_profile": {
-        "default": "mdi:shield-off-outline",
-        "state": {
-          "on": "mdi:shield-lock"
-        }
       }
     }
   },

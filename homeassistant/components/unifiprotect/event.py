@@ -722,7 +722,7 @@ _ALARM_HUB_EVENT_DESCRIPTION = EventEntityDescription(
 )
 
 
-def _alarm_hub_terminals(hub: LinkStation) -> set[int] | None:
+def alarm_hub_terminals(hub: LinkStation) -> set[int] | None:
     """Return the inputs that have a numbered terminal, if the hub lists them.
 
     The emergency input has its own connector and no number.
@@ -810,7 +810,7 @@ class ProtectAlarmHubEventEntity(
             return
         event_data = _alarm_hub_event_data(event)
         hub = self._ufp_public_obj
-        terminals = _alarm_hub_terminals(hub) if isinstance(hub, LinkStation) else None
+        terminals = alarm_hub_terminals(hub) if isinstance(hub, LinkStation) else None
         if input_id is not None and (terminals is None or input_id in terminals):
             # Protect numbers the inputs from 1, the API from 0.
             event_data[ATTR_INPUT] = input_id + 1
@@ -875,7 +875,7 @@ def _async_alarm_hub_event_entities(
     Every enabled input with a numbered terminal gets its own entity. A hub
     that lists no terminals gets one for every enabled input.
     """
-    terminals = _alarm_hub_terminals(hub)
+    terminals = alarm_hub_terminals(hub)
     inputs = {
         input_id: hub_input
         for input_id, hub_input in hub.alarm_hub_inputs.items()

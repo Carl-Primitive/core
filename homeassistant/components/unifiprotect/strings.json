@@ -172,6 +172,9 @@
       }
     },
     "binary_sensor": {
+      "alarm_hub_input": {
+        "name": "Input {input}"
+      },
       "animal_detected": {
         "name": "Animal detected"
       },
@@ -755,6 +758,12 @@
       },
       "wifi_signal_strength": {
         "name": "Wi-Fi signal strength"
+      },
+      "alarm_hub_battery_voltage": {
+        "name": "Battery voltage"
+      },
+      "alarm_hub_last_event": {
+        "name": "Last event"
       }
     },
     "switch": {
@@ -859,6 +868,9 @@
       },
       "tracking_person": {
         "name": "[%key:component::unifiprotect::entity::binary_sensor::tracking_person::name%]"
+      },
+      "arm_profile": {
+        "name": "Arm {profile}"
       }
     },
     "text": {
@@ -870,6 +882,12 @@
   "exceptions": {
     "api_key_required": {
       "message": "API key is required. Please reauthenticate this integration to provide an API key."
+    },
+    "arm_not_ready": {
+      "message": "Can't arm {profile}: one of its triggers isn't ready. Check the UniFi Protect app."
+    },
+    "arm_not_ready_triggers": {
+      "message": "Can't arm {profile}. Not ready: {triggers}"
     },
     "cannot_connect": {
       "message": "Could not connect to the UniFi Protect console"

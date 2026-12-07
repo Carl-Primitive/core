@@ -9,7 +9,9 @@ from uiprotect.data import (
     ExternalArmProfileState,
     NvrArmModeStatus,
 )
-from uiprotect.exceptions import GlobalAlarmManagerError
+from uiprotect.data.public_devices import LinkStation
+from uiprotect.data.types import AlarmHubCoverStatus
+from uiprotect.exceptions import BadRequest, ClientError, GlobalAlarmManagerError
 
 from homeassistant.components.alarm_control_panel import (
     DOMAIN as ALARM_CONTROL_PANEL_DOMAIN,
@@ -32,7 +34,48 @@ from .utils import async_ufp_instance_command
 PARALLEL_UPDATES = 0
 
 _NVR_ALARM_KEY = "alarm"
-_PROFILE_KEY_PREFIX = "arm_profile_"
+_PROFILE_KEY_PREFIX = "alarm_"
+_CONFLICT_STATUS = "Status: 409"
+
+
+def _unready_triggers(hubs: Collection[LinkStation], profile_id: str) -> list[str]:
+    """Name what keeps an arm profile from arming (local build).
+
+    Lists the enabled inputs that read ``alarm`` and belong to the profile, or
+    name no profiles (consoles on the external alarm manager leave
+    ``allowedArmingProfiles`` empty), and, since a hub does not say which
+    profiles its tamper cover belongs to, any open cover.
+    """
+    names: list[str] = []
+    for hub in hubs:
+        if not hub.is_alarm_hub:
+            continue
+        label = hub.name or hub.model_name or hub.id
+        cover = hub.alarm_hub_cover
+        if cover is not None and cover.status is AlarmHubCoverStatus.OPEN:
+            names.append(f"{label} tamper")
+        raw_inputs = (hub.alarm_hub or {}).get("input")
+        if not isinstance(raw_inputs, dict):
+            continue
+        for key, raw in sorted(
+            raw_inputs.items(),
+            key=lambda item: int(item[0]) if item[0].isdigit() else 0,
+        ):
+            if (
+                not isinstance(raw, dict)
+                or not key.isdigit()
+                or raw.get("enable") != "on"
+                or raw.get("status") != "alarm"
+                or (
+                    (allowed := raw.get("allowedArmingProfiles"))
+                    and profile_id not in allowed
+                )
+            ):
+                continue
+            # Protect numbers the inputs from 1, the API from 0.
+            names.append(raw.get("name") or f"{label} input {int(key) + 1}")
+    return names
+
 
 _UIPROTECT_TO_HA: dict[NvrArmModeStatus, AlarmControlPanelState] = {
     NvrArmModeStatus.DISABLED: AlarmControlPanelState.DISARMED,
@@ -284,5 +327,45 @@ class ProtectExternalArmProfileAlarmControlPanel(
     @async_ufp_instance_command
     @override
     async def async_alarm_arm_away(self, code: str | None = None) -> None:
-        """Arm the profile."""
-        await self.data.api.arm_external_arm_profile_public(self._profile_id)
+        """Arm the profile, naming the triggers that block it."""
+        await async_arm_profile(self.data, self._profile_id)
+
+
+async def async_arm_profile(data: ProtectData, profile_id: str) -> None:
+    """Arm an external arm profile, naming the triggers that block it."""
+    try:
+        await data.api.arm_external_arm_profile_public(profile_id)
+    except GlobalAlarmManagerError:
+        raise
+    except BadRequest as err:
+        if _CONFLICT_STATUS not in str(err):
+            raise
+        raise await _async_not_ready_error(data, profile_id) from err
+
+
+async def _async_not_ready_error(
+    data: ProtectData, profile_id: str
+) -> HomeAssistantError:
+    """Build the error for an arm the console refused as not ready."""
+    api = data.api
+    hubs: Collection[LinkStation]
+    try:
+        hubs = await api.get_alarm_hubs_public()
+    except ClientError:
+        hubs = list(api.public_bootstrap.alarm_hubs.values())
+    profile = api.public_bootstrap.external_arm_profiles.get(profile_id)
+    title = profile.title if profile is not None else profile_id
+    if not (triggers := _unready_triggers(hubs, profile_id)):
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="arm_not_ready",
+            translation_placeholders={"profile": title},
+        )
+    return HomeAssistantError(
+        translation_domain=DOMAIN,
+        translation_key="arm_not_ready_triggers",
+        translation_placeholders={
+            "profile": title,
+            "triggers": ", ".join(triggers),
+        },
+    )

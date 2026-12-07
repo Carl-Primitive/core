@@ -21,9 +21,17 @@ from uiprotect.data import (
 )
 from uiprotect.data.nvr import UOSDisk
 from uiprotect.data.public_devices import (
+    AlarmHubInput,
+    LinkStation,
     PublicDeviceModel,
     PublicSensor,
     SensorFeatureCapability,
+)
+from uiprotect.data.types import (
+    AlarmHubBatteryStatus,
+    AlarmHubCoverStatus,
+    AlarmHubInputStatus,
+    AlarmHubInputType,
 )
 
 from homeassistant.components.binary_sensor import (
@@ -39,6 +47,7 @@ from homeassistant.helpers.entity_platform import (
     async_get_current_platform,
 )
 
+from .alarm_hub_inputs import AlarmHubInputTracker, tracked_input_ids
 from .data import ProtectData, ProtectDeviceType, UFPConfigEntry
 from .entity import (
     BaseProtectEntity,
@@ -53,6 +62,7 @@ from .entity import (
     async_all_device_entities,
     async_remove_unsupported_sense_entities,
 )
+from .event import alarm_hub_terminals
 from .migrate import async_is_new_ring_or_motion_sensor
 
 _KEY_DOOR = "door"
@@ -689,6 +699,139 @@ class ProtectRelayInputBinarySensor(
         )
 
 
+_ALARM_HUB_INPUT_DEVICE_CLASS: dict[AlarmHubInputType, BinarySensorDeviceClass] = {
+    AlarmHubInputType.ENTRY: BinarySensorDeviceClass.OPENING,
+    AlarmHubInputType.MOTION: BinarySensorDeviceClass.MOTION,
+    AlarmHubInputType.SMOKE: BinarySensorDeviceClass.SMOKE,
+    # No dedicated glass-break class; SOUND is the closest fit.
+    AlarmHubInputType.GLASS_BREAK: BinarySensorDeviceClass.SOUND,
+    AlarmHubInputType.EMERGENCY_BUTTON: BinarySensorDeviceClass.SAFETY,
+}
+
+
+class ProtectAlarmHubInputBinarySensor(
+    ProtectPublicChannelEntity[AlarmHubInput], BinarySensorEntity
+):
+    """State of an alarm hub input (local build).
+
+    The status is the cached hub's, kept current by ``AlarmHubInputTracker``.
+    """
+
+    _state_attrs = ("_attr_available", "_attr_is_on")
+    _ufp_requires_events_ws = True
+
+    def __init__(
+        self,
+        data: ProtectData,
+        hub: LinkStation,
+        input_id: int,
+        hub_input: AlarmHubInput,
+    ) -> None:
+        """Initialize the alarm hub input binary sensor."""
+        # The description key keeps the earlier local build's unique ID.
+        description = BinarySensorEntityDescription(
+            key=f"input_{input_id}",
+            translation_key="alarm_hub_input",
+            device_class=_ALARM_HUB_INPUT_DEVICE_CLASS.get(hub_input.input_type)
+            if hub_input.input_type is not None
+            else None,
+        )
+        super().__init__(data, hub, description, input_id)
+        # Protect numbers the inputs from 1, the API from 0.
+        self._attr_translation_placeholders = {"input": str(input_id + 1)}
+        if hub_input.name:
+            self._attr_name = hub_input.name
+
+    @callback
+    @override
+    def _async_get_channel(self, device: PublicDeviceModel) -> AlarmHubInput | None:
+        if not isinstance(device, LinkStation):
+            return None
+        hub_input = device.alarm_hub_inputs.get(self._channel_id)
+        # An unreadable input is unavailable rather than a definite "off".
+        # FAULT/SHORT/CUT are known states and read off.
+        if hub_input is None or hub_input.status is AlarmHubInputStatus.UNKNOWN:
+            return None
+        return hub_input
+
+    @callback
+    @override
+    def _async_update_from_channel(self, channel: AlarmHubInput) -> None:
+        self._attr_is_on = channel.status is AlarmHubInputStatus.ALARM
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ProtectAlarmHubBinaryEntityDescription(BinarySensorEntityDescription):
+    """Describes an alarm hub binary sensor (local build)."""
+
+    value_fn: Callable[[LinkStation], bool]
+
+
+def _alarm_hub_tamper(hub: LinkStation) -> bool:
+    cover = hub.alarm_hub_cover
+    return cover is not None and cover.status is AlarmHubCoverStatus.OPEN
+
+
+def _alarm_hub_battery_problem(hub: LinkStation) -> bool:
+    battery = hub.alarm_hub_battery
+    return battery is not None and battery.battery_status in (
+        AlarmHubBatteryStatus.LOW,
+        AlarmHubBatteryStatus.CRITICAL,
+    )
+
+
+ALARM_HUB_BINARY_SENSORS: tuple[ProtectAlarmHubBinaryEntityDescription, ...] = (
+    ProtectAlarmHubBinaryEntityDescription(
+        key="tamper",
+        device_class=BinarySensorDeviceClass.TAMPER,
+        value_fn=_alarm_hub_tamper,
+    ),
+    ProtectAlarmHubBinaryEntityDescription(
+        key="battery",
+        device_class=BinarySensorDeviceClass.BATTERY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_alarm_hub_battery_problem,
+    ),
+)
+
+
+class ProtectAlarmHubBinarySensor(ProtectDeviceEntity, BinarySensorEntity):
+    """Tamper cover or backup battery of an alarm hub (local build).
+
+    The cached hub is kept current by ``AlarmHubInputTracker``.
+    """
+
+    entity_description: ProtectAlarmHubBinaryEntityDescription
+    _state_attrs = ("_attr_available", "_attr_is_on")
+    _ufp_uses_public = True
+
+    @callback
+    @override
+    def _async_update_device_from_protect(self, device: ProtectDeviceType) -> None:
+        super()._async_update_device_from_protect(device)
+        if (hub := self._ufp_public_obj) is not None:
+            self._attr_is_on = self.entity_description.value_fn(cast(LinkStation, hub))
+
+
+@callback
+def _async_alarm_hub_input_entities(
+    data: ProtectData, hub: LinkStation
+) -> list[BaseProtectEntity]:
+    """Build the hub's tamper and battery sensors and one per enabled input."""
+    terminals = alarm_hub_terminals(hub)
+    inputs = hub.alarm_hub_inputs
+    entities: list[BaseProtectEntity] = [
+        ProtectAlarmHubBinarySensor(data, hub, description)
+        for description in ALARM_HUB_BINARY_SENSORS
+    ]
+    entities += [
+        ProtectAlarmHubInputBinarySensor(data, hub, input_id, inputs[input_id])
+        for input_id in tracked_input_ids(hub)
+        if terminals is None or input_id in terminals
+    ]
+    return entities
+
+
 MODEL_DESCRIPTIONS_WITH_CLASS = (
     (_MODEL_DESCRIPTIONS, ProtectDeviceBinarySensor),
     (_MOUNTABLE_MODEL_DESCRIPTIONS, MountableProtectDeviceBinarySensor),
@@ -803,6 +946,9 @@ async def async_setup_entry(
                 for description in FOB_BINARY_SENSORS
             )
             return
+        if isinstance(device, LinkStation) and device.is_alarm_hub:
+            async_add_entities(_async_alarm_hub_input_entities(data, device))
+            return
         async_add_entities(_async_model_entities(data, public_device=device))
 
     @callback
@@ -813,6 +959,8 @@ async def async_setup_entry(
             entities += _async_event_entities(data, ufp_device=device)
         async_add_entities(entities)
 
+    input_tracker = AlarmHubInputTracker(hass, data)
+    entry.async_on_unload(input_tracker.async_start())
     entry.async_on_unload(
         async_dispatcher_connect(hass, data.public_add_signal, _add_new_public_device)
     )
@@ -829,6 +977,11 @@ async def async_setup_entry(
             ProtectFobBinarySensor(data, fob, description)
             for fob in api.public_bootstrap.fobs.values()
             for description in FOB_BINARY_SENSORS
+        )
+        async_add_entities(
+            entity
+            for hub in api.public_bootstrap.alarm_hubs.values()
+            for entity in _async_alarm_hub_input_entities(data, hub)
         )
 
     @callback

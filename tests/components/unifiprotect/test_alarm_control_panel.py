@@ -477,7 +477,7 @@ async def test_external_profiles_replace_nvr_panel(
     assert entity_registry.async_get(old.entity_id) is None
     entity = entity_registry.async_get(HOME_ENTITY_ID)
     assert entity is not None
-    assert entity.unique_id == f"{nvr.mac}_arm_profile_p1"
+    assert entity.unique_id == f"{nvr.mac}_alarm_p1"
     assert hass.states.get(HOME_ENTITY_ID).state == AlarmControlPanelState.DISARMED
     assert hass.states.get(NIGHT_ENTITY_ID).state == AlarmControlPanelState.ARMED_AWAY
 
@@ -672,7 +672,7 @@ async def test_external_profile_deleted_while_stopped(
     stale = entity_registry.async_get_or_create(
         ALARM_DOMAIN,
         "unifiprotect",
-        f"{nvr.mac}_arm_profile_gone",
+        f"{nvr.mac}_alarm_gone",
         config_entry=ufp.entry,
     )
     _setup_external(ufp, _make_profile("p1", "Home"), live=live)
@@ -692,7 +692,7 @@ async def test_profile_panels_removed_in_local_mode(
     stale = entity_registry.async_get_or_create(
         ALARM_DOMAIN,
         "unifiprotect",
-        f"{nvr.mac}_arm_profile_p1",
+        f"{nvr.mac}_alarm_p1",
         config_entry=ufp.entry,
     )
     pb = _make_public_bootstrap(_make_arm_mode(NvrArmModeStatus.DISABLED))
@@ -771,7 +771,7 @@ async def test_profile_panels_kept_when_mode_unreported(
     stale = entity_registry.async_get_or_create(
         ALARM_DOMAIN,
         "unifiprotect",
-        f"{nvr.mac}_arm_profile_p1",
+        f"{nvr.mac}_alarm_p1",
         config_entry=ufp.entry,
     )
     pb = _make_public_bootstrap(_make_arm_mode(NvrArmModeStatus.DISABLED))

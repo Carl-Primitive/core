@@ -19,7 +19,12 @@ from uiprotect.data import (
     ProtectDeviceModel,
     Sensor,
 )
-from uiprotect.data.public_devices import PublicDeviceModel, SensorFeatureCapability
+from uiprotect.data.public_devices import (
+    LinkStation,
+    PublicDeviceModel,
+    SensorFeatureCapability,
+)
+from uiprotect.data.types import AlarmHubConnectionState
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -676,6 +681,65 @@ class ProtectFobSensor(ProtectDeviceEntity, SensorEntity):
             self._attr_native_value = self.entity_description.value_fn(cast(Fob, fob))
 
 
+@dataclass(frozen=True, kw_only=True)
+class ProtectAlarmHubSensorEntityDescription(SensorEntityDescription):
+    """Describes an alarm hub sensor (local build)."""
+
+    value_fn: Callable[[LinkStation], datetime | float | None]
+
+
+def _alarm_hub_battery_voltage(hub: LinkStation) -> float | None:
+    # A disconnected, removed or flat battery all report 0 V; read unknown.
+    battery = hub.alarm_hub_battery
+    if battery is None or battery.connection is not AlarmHubConnectionState.CONNECTED:
+        return None
+    return battery.voltage
+
+
+def _alarm_hub_last_event(hub: LinkStation) -> datetime | None:
+    return hub.last_event
+
+
+ALARM_HUB_SENSORS: tuple[ProtectAlarmHubSensorEntityDescription, ...] = (
+    ProtectAlarmHubSensorEntityDescription(
+        key="battery_voltage",
+        translation_key="alarm_hub_battery_voltage",
+        device_class=SensorDeviceClass.VOLTAGE,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_alarm_hub_battery_voltage,
+    ),
+    ProtectAlarmHubSensorEntityDescription(
+        key="last_event",
+        translation_key="alarm_hub_last_event",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_alarm_hub_last_event,
+    ),
+)
+
+
+class ProtectAlarmHubSensor(ProtectDeviceEntity, SensorEntity):
+    """Battery voltage or last event of an alarm hub (local build).
+
+    The cached hub is kept current by ``AlarmHubInputTracker``.
+    """
+
+    entity_description: ProtectAlarmHubSensorEntityDescription
+    _state_attrs = ("_attr_available", "_attr_native_value")
+    _ufp_uses_public = True
+
+    @callback
+    @override
+    def _async_update_device_from_protect(self, device: ProtectDeviceType) -> None:
+        super()._async_update_device_from_protect(device)
+        if (hub := self._ufp_public_obj) is not None:
+            self._attr_native_value = self.entity_description.value_fn(
+                cast(LinkStation, hub)
+            )
+
+
 @callback
 def _async_public_entities(
     data: ProtectData, device: PublicDeviceModel
@@ -684,6 +748,11 @@ def _async_public_entities(
     if isinstance(device, Fob):
         return [
             ProtectFobSensor(data, device, description) for description in FOB_SENSORS
+        ]
+    if isinstance(device, LinkStation) and device.is_alarm_hub:
+        return [
+            ProtectAlarmHubSensor(data, device, description)
+            for description in ALARM_HUB_SENSORS
         ]
     return list(
         async_all_device_entities(
@@ -720,6 +789,8 @@ async def async_setup_entry(
     if api.has_public_bootstrap:
         for fob in api.public_bootstrap.fobs.values():
             entities.extend(_async_public_entities(data, fob))
+        for hub in api.public_bootstrap.alarm_hubs.values():
+            entities.extend(_async_public_entities(data, hub))
 
     if api.is_public_only:
         # The remaining sensors read the private bootstrap; the migrated ones

@@ -6,6 +6,7 @@ from functools import partial
 from typing import Any, Literal, cast, override
 
 from uiprotect.data import (
+    NVR,
     Camera,
     ModelType,
     ProtectAdoptableDeviceModel,
@@ -27,6 +28,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from .arm_profile_switch import async_setup_arm_profile_switches
 from .const import DOMAIN
 from .data import ProtectData, ProtectDeviceType, UFPConfigEntry
 from .entity import (
@@ -570,6 +572,12 @@ async def async_setup_entry(
     if api.has_public_bootstrap:
         for relay in api.public_bootstrap.relays.values():
             _add_relay_outputs(relay)
+        arm_nvr = (
+            cast(NVR, api.public_bootstrap.nvr)
+            if api.is_public_only
+            else api.bootstrap.nvr
+        )
+        async_setup_arm_profile_switches(hass, entry, arm_nvr, async_add_entities)
 
 
 class ProtectRelayOutputSwitch(

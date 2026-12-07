@@ -86,6 +86,7 @@ def _ufp_with_alarm_hub(ufp: MockUFPFixture, alarm_hub: LinkStation) -> MockUFPF
     """Configure the ufp fixture with one alarm hub via the public API."""
     ufp.api.has_public_bootstrap = True
     ufp.api.public_bootstrap = _make_public_bootstrap(alarm_hub)
+    ufp.api.get_alarm_hub_public = AsyncMock(return_value=alarm_hub)
     return ufp
 
 

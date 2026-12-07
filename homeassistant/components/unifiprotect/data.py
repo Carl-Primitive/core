@@ -58,6 +58,7 @@ from .const import (
 from .utils import async_get_devices_by_type
 
 _LOGGER = logging.getLogger(__name__)
+_ALARM_HUB_EVENT_PREFIX = "alarmHub"
 type ProtectDeviceType = ProtectAdoptableDeviceModel | NVR | PublicDeviceModel
 type UFPConfigEntry = ConfigEntry[ProtectData]
 
@@ -149,6 +150,7 @@ class ProtectData:
         self._public_event_subscriptions: defaultdict[
             tuple[str, EventType], set[Callable[[ProtectEvent], None]]
         ] = defaultdict(set)
+        self._alarm_hub_event_subscriptions: set[Callable[[ProtectEvent], None]] = set()
         self._public_subscriptions: defaultdict[
             str, set[Callable[[PublicDeviceModel | None], None]]
         ] = defaultdict(set)
@@ -522,9 +524,16 @@ class ProtectData:
         """
         if change is EventChange.REMOVED:
             return
+        device_id = event.device_id
+        if event.type.value.startswith(_ALARM_HUB_EVENT_PREFIX):
+            # Local build: these events name the hub only in metadata.deviceId.
+            if event.metadata is not None and event.metadata.device_id:
+                device_id = event.metadata.device_id
+            for hub_callback in list(self._alarm_hub_event_subscriptions):
+                hub_callback(event)
         if not (
             subscriptions := self._public_event_subscriptions.get(
-                (event.device_id, event.type)
+                (device_id, event.type)
             )
         ):
             return
@@ -839,6 +848,14 @@ class ProtectData:
         self._subscriptions[mac].remove(update_callback)
         if not self._subscriptions[mac]:
             del self._subscriptions[mac]
+
+    @callback
+    def async_subscribe_alarm_hub_events(
+        self, update_callback: Callable[[ProtectEvent], None]
+    ) -> CALLBACK_TYPE:
+        """Add a callback for every alarm hub event, whatever its hub (local build)."""
+        self._alarm_hub_event_subscriptions.add(update_callback)
+        return partial(self._alarm_hub_event_subscriptions.discard, update_callback)
 
     @callback
     def async_subscribe_public_event(

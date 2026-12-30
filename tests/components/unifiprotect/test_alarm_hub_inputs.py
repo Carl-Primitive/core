@@ -1,5 +1,6 @@
 """Tests for the alarm hub entry and motion sensors and their reconcile (local build)."""
 
+from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -334,3 +335,186 @@ async def test_motion_reads_stop_after_the_last_delay(
 
     assert hass.states.get(MOTION).state == STATE_ON
     assert ufp_with_alarm_hub.api.get_alarm_hub_public.await_count == 5
+
+
+def _alarm_event(
+    hub_id: str,
+    event_type: EventType,
+    input_id: int,
+    event_id: str = "alarm-1",
+    *,
+    status: str = "alarm",
+    age: timedelta = timedelta(0),
+):
+    """Build the event of an input that goes into alarm."""
+    start = dt_util.utcnow() - age
+    metadata = PublicEventMetadata(
+        device_id=hub_id, pin=str(input_id), status_text=status
+    )
+    return _event(hub_id, event_type, event_id).model_copy(
+        update={"metadata": metadata, "start": start, "end": start}
+    )
+
+
+HELD_INPUTS = pytest.mark.parametrize(
+    ("event_type", "input_id", "entity_id"),
+    [
+        (EventType.ALARM_HUB_SMOKE, 4, "binary_sensor.alarm_hub_kitchen_smoke"),
+        (
+            EventType.ALARM_HUB_GLASS_BREAK,
+            8,
+            "binary_sensor.alarm_hub_living_room_window",
+        ),
+        (
+            EventType.ALARM_HUB_BUTTON_PRESS,
+            16,
+            "binary_sensor.alarm_hub_24_hour_tamper",
+        ),
+    ],
+)
+
+
+@HELD_INPUTS
+@pytest.mark.parametrize("read_status", ["normal", "short"])
+@pytest.mark.usefixtures("no_delays")
+async def test_a_brief_alarm_is_held(
+    hass: HomeAssistant,
+    ufp_with_alarm_hub: MockUFPFixture,
+    alarm_hub: LinkStation,
+    event_type: EventType,
+    input_id: int,
+    entity_id: str,
+    read_status: str,
+) -> None:
+    """An alarm that no read sees still turns the sensor on for the hold."""
+    await init_entry(hass, ufp_with_alarm_hub, [])
+    assert hass.states.get(entity_id).state == STATE_OFF
+    fresh = _hub()
+    _set_status(fresh, input_id, read_status)
+    ufp_with_alarm_hub.api.get_alarm_hub_public = AsyncMock(return_value=fresh)
+
+    ufp_with_alarm_hub.events_msg(
+        _alarm_event(alarm_hub.id, event_type, input_id), EventChange.STARTED
+    )
+    assert hass.states.get(entity_id).state == STATE_ON
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.states.get(entity_id).state == STATE_ON
+    assert ufp_with_alarm_hub.api.get_alarm_hub_public.await_count == 5
+    assert hass.states.get(DOOR).state == STATE_OFF
+
+
+@HELD_INPUTS
+@pytest.mark.usefixtures("no_delays")
+async def test_a_held_alarm_clears_and_only_a_new_event_repeats_it(
+    hass: HomeAssistant,
+    ufp_with_alarm_hub: MockUFPFixture,
+    alarm_hub: LinkStation,
+    monkeypatch: pytest.MonkeyPatch,
+    event_type: EventType,
+    input_id: int,
+    entity_id: str,
+) -> None:
+    """A read after the hold turns the sensor off; the same event cannot undo it."""
+    monkeypatch.setattr(alarm_hub_inputs, "ALARM_HOLD", timedelta(0))
+    await init_entry(hass, ufp_with_alarm_hub, [])
+    ufp_with_alarm_hub.api.get_alarm_hub_public = AsyncMock(return_value=_hub())
+    event = _alarm_event(alarm_hub.id, event_type, input_id)
+
+    ufp_with_alarm_hub.events_msg(event, EventChange.STARTED)
+    assert hass.states.get(entity_id).state == STATE_ON
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(entity_id).state == STATE_OFF
+
+    for change in (EventChange.UPDATED, EventChange.ENDED):
+        ufp_with_alarm_hub.events_msg(event, change)
+        assert hass.states.get(entity_id).state == STATE_OFF
+
+    ufp_with_alarm_hub.events_msg(
+        _alarm_event(alarm_hub.id, event_type, input_id, "alarm-2"),
+        EventChange.STARTED,
+    )
+    assert hass.states.get(entity_id).state == STATE_ON
+
+
+@pytest.mark.parametrize(
+    ("event_type", "input_id", "status", "age", "entity_id"),
+    [
+        pytest.param(
+            EventType.ALARM_HUB_SMOKE,
+            4,
+            "alarm",
+            timedelta(minutes=30),
+            "binary_sensor.alarm_hub_kitchen_smoke",
+            id="old",
+        ),
+        pytest.param(
+            EventType.ALARM_HUB_SMOKE,
+            4,
+            "normal",
+            timedelta(0),
+            "binary_sensor.alarm_hub_kitchen_smoke",
+            id="back-to-rest",
+        ),
+        pytest.param(
+            EventType.ALARM_HUB_MOTION, 24, "alarm", timedelta(0), MOTION, id="motion"
+        ),
+        pytest.param(
+            EventType.ALARM_HUB_ENTRY_OPENED,
+            25,
+            "alarm",
+            timedelta(0),
+            DOOR,
+            id="entry",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("no_delays")
+async def test_other_events_only_read_the_hub(
+    hass: HomeAssistant,
+    ufp_with_alarm_hub: MockUFPFixture,
+    alarm_hub: LinkStation,
+    event_type: EventType,
+    input_id: int,
+    status: str,
+    age: timedelta,
+    entity_id: str,
+) -> None:
+    """Old and at-rest events, doors and motion follow the reads alone."""
+    await init_entry(hass, ufp_with_alarm_hub, [])
+    ufp_with_alarm_hub.api.get_alarm_hub_public = AsyncMock(return_value=_hub())
+
+    ufp_with_alarm_hub.events_msg(
+        _alarm_event(alarm_hub.id, event_type, input_id, status=status, age=age),
+        EventChange.STARTED,
+    )
+    assert hass.states.get(entity_id).state == STATE_OFF
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.states.get(entity_id).state == STATE_OFF
+    ufp_with_alarm_hub.api.get_alarm_hub_public.assert_awaited()
+
+
+@pytest.mark.parametrize("pin", [None, "emergency", "99"])
+@pytest.mark.usefixtures("no_delays")
+async def test_an_alarm_without_a_known_input_only_reads(
+    hass: HomeAssistant,
+    ufp_with_alarm_hub: MockUFPFixture,
+    alarm_hub: LinkStation,
+    pin: str | None,
+) -> None:
+    """An alarm event that names no known input turns nothing on."""
+    await init_entry(hass, ufp_with_alarm_hub, [])
+    ufp_with_alarm_hub.api.get_alarm_hub_public = AsyncMock(return_value=_hub())
+    event = _alarm_event(alarm_hub.id, EventType.ALARM_HUB_SMOKE, 4)
+
+    ufp_with_alarm_hub.events_msg(
+        event.model_copy(
+            update={"metadata": event.metadata.model_copy(update={"pin": pin})}
+        ),
+        EventChange.STARTED,
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.states.get("binary_sensor.alarm_hub_kitchen_smoke").state == STATE_OFF
+    ufp_with_alarm_hub.api.get_alarm_hub_public.assert_awaited()

@@ -10,6 +10,10 @@ read over REST, which reports each input's live status:
   still reads ``alarm``, reads on a bounded backoff, since Protect may send no
   event when those clear.
 
+A smoke, glass break or button alarm can clear before the first read. So its
+event turns the input on by itself, and reads cannot turn it off again for
+``ALARM_HOLD``.
+
 Each read also copies the hub's tamper cover, backup battery and last event.
 
 An event without a usable ``metadata.deviceId`` refreshes every alarm hub.
@@ -25,13 +29,14 @@ import logging
 from typing import Any
 
 from uiprotect import ProtectEvent
-from uiprotect.data import OnOffState
+from uiprotect.data import EventType, OnOffState
 from uiprotect.data.public_devices import LinkStation
 from uiprotect.data.types import AlarmHubInputStatus, AlarmHubInputType
 from uiprotect.exceptions import ClientError
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
 
 from .data import ProtectData
 
@@ -52,6 +57,19 @@ MOTION_CLEAR_DELAYS: tuple[float, ...] = (
     120.0,
     300.0,
     300.0,
+)
+
+# Shortest time an input stays on after an event in ``_HELD_EVENT_TYPES``.
+ALARM_HOLD = timedelta(seconds=30)
+# The library reports an event again on updates and when it expires, long after
+# the alarm. Only a recent event turns its input on.
+ALARM_EVENT_MAX_AGE = timedelta(minutes=2)
+_HELD_EVENT_TYPES = frozenset(
+    {
+        EventType.ALARM_HUB_SMOKE,
+        EventType.ALARM_HUB_GLASS_BREAK,
+        EventType.ALARM_HUB_BUTTON_PRESS,
+    }
 )
 
 _HUB_STATE_KEYS = ("battery", "cover")
@@ -88,6 +106,10 @@ class AlarmHubInputTracker:
         self._refresh_tasks: dict[str, asyncio.Task[None]] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
         self._reconciling = False
+        # Loop time until which an input stays on, by hub and input id.
+        self._held_until: dict[tuple[str, int], float] = {}
+        # Start of the recent events that already turned their input on, by id.
+        self._held_events: dict[str, datetime] = {}
 
     @callback
     def async_start(self) -> CALLBACK_TYPE:
@@ -131,8 +153,51 @@ class AlarmHubInputTracker:
         _LOGGER.debug(
             "Alarm hub event %s (%s); reading %s", event.type.value, event.id, targets
         )
+        if hub_id in hubs:
+            self._async_hold_alarm(hubs[hub_id], event)
         for target in targets:
             self._async_schedule_refresh(target)
+
+    @callback
+    def _async_hold_alarm(self, hub: LinkStation, event: ProtectEvent) -> None:
+        """Turn on the input of an alarm event, once per event."""
+        if (
+            event.type not in _HELD_EVENT_TYPES
+            or (metadata := event.metadata) is None
+            or metadata.status_text == AlarmHubInputStatus.NORMAL
+            or (pin := metadata.pin) is None
+            or not pin.isdecimal()
+        ):
+            return
+        now = dt_util.utcnow()
+        self._held_events = {
+            event_id: start
+            for event_id, start in self._held_events.items()
+            if now - start <= ALARM_EVENT_MAX_AGE
+        }
+        if event.id in self._held_events or now - event.start > ALARM_EVENT_MAX_AGE:
+            return
+        input_id = int(pin)
+        if (
+            input_id not in tracked_input_ids(hub)
+            or (raw := _raw_input(hub, input_id)) is None
+        ):
+            return
+        self._held_events[event.id] = event.start
+        self._held_until[hub.id, input_id] = (
+            self._hass.loop.time() + ALARM_HOLD.total_seconds()
+        )
+        if raw.get("status") == AlarmHubInputStatus.ALARM:
+            return
+        _LOGGER.debug(
+            "Alarm hub %s now alarm (event)", _input_label(hub, input_id, raw)
+        )
+        raw["status"] = AlarmHubInputStatus.ALARM.value
+        self._data._async_signal_public_update(hub.mac, hub)  # noqa: SLF001
+
+    def _is_held(self, hub_id: str, input_id: int) -> bool:
+        """Return whether an input stays on whatever a read reports."""
+        return self._held_until.get((hub_id, input_id), 0) > self._hass.loop.time()
 
     @callback
     def _async_schedule_refresh(self, hub_id: str) -> None:
@@ -201,6 +266,8 @@ class AlarmHubInputTracker:
                 continue
             checked += 1
             fresh_status = fresh_raw.get("status")
+            if self._is_held(cached.id, input_id):
+                fresh_status = AlarmHubInputStatus.ALARM.value
             cached_status = cached_raw.get("status")
             if fresh_status == cached_status:
                 continue

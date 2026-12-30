@@ -1,6 +1,6 @@
 """Tests for the UniFi Protect Alarm Hub (Public API) entities."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -68,7 +68,7 @@ def _hub_event(
     event_id: str = "evt-1",
 ) -> ProtectEvent:
     """Build an alarm hub ``ProtectEvent``; real ones have ``start == end``."""
-    when = datetime(2026, 1, 1)
+    when = datetime(2026, 1, 1, tzinfo=UTC)
     return ProtectEvent(
         id=event_id,
         type=event_type,
